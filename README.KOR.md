@@ -127,6 +127,18 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 
 전체 파이프라인: [`docs/concepts/evaluation-pipeline.md`](./docs/concepts/evaluation-pipeline.md).
 
+## 벤치마크 (V2)
+
+**ScienceAgentBench**(102개 태스크)의 주요 비교 결과입니다. SOLO와 ONESHOT / DRAFT의 결과는 3회 실행의 평균입니다.
+
+| 모드 | 성공률 | CBS | 태스크당 비용 |
+| --- | ---: | ---: | ---: |
+| SOLO(3회 평균) | 29.4 % | 0.921 | $0.12 |
+| ONESHOT / DRAFT(3회 평균) | 34.3 % | 0.874 | $0.28 |
+| **DARWIN** | **47.1 %** | **0.940** | **$3.49** |
+| REDRAW | 42.2 % | 0.883 | $5.11 |
+| GREEDY | 40.2 % | 0.908 | $3.95 |
+
 ## 벤치마크 (V1)
 
 **ScienceAgentBench**(102개 태스크, `task` 모드 — 플래닝 레이어를 건너뛰어 워크플로우 합성 및 정제만을 독립적으로 평가)에서 평가했습니다:
@@ -140,10 +152,6 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 > **ScienceAgentBench에서 DeepSeek-V3.2 반복 학습으로 43.1% 성공률 — 단일 에이전트 베이스라인 대비 +4.9 포인트, 태스크당 비용 $1.70.**
 
 > ScienceAgentBench에서 DeepSeek-V3.2를 사용했을 때, 반복 학습은 GPT-4o에서는 성능을 향상시키지만 Claude Haiku 4.5에서는 미세한 성능 저하를 보입니다 — 모델 의존적 동작은 [논문](https://arxiv.org/abs/2603.28986)에서 분석합니다. PaperBench 결과는 [`docs/papers_bench_evaluation.md`](./docs/papers_bench_evaluation.md)를 참조하세요.
-
-## 벤치마크 (V2)
-
-**현재 평가 중**
 
 ---
 

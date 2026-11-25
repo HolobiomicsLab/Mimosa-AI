@@ -127,6 +127,18 @@ mutator は**証拠に基づくテキスト勾配**に導かれます — 敗北
 
 完全なパイプライン: [`docs/concepts/evaluation-pipeline.md`](./docs/concepts/evaluation-pipeline.md)。
 
+## ベンチマーク (V2)
+
+**ScienceAgentBench**（102 タスク）での主要な比較結果です。SOLO と ONESHOT / DRAFT の結果は 3 回の実行の平均です。
+
+| モード | 成功率 | CBS | タスクあたりコスト |
+| --- | ---: | ---: | ---: |
+| SOLO（3 回の平均） | 29.4 % | 0.921 | $0.12 |
+| ONESHOT / DRAFT（3 回の平均） | 34.3 % | 0.874 | $0.28 |
+| **DARWIN** | **47.1 %** | **0.940** | **$3.49** |
+| REDRAW | 42.2 % | 0.883 | $5.11 |
+| GREEDY | 40.2 % | 0.908 | $3.95 |
+
 ## ベンチマーク (V1)
 
 **ScienceAgentBench**（102 タスク、`task` モード — 計画レイヤをバイパスしてワークフロー合成と改良を単独で評価）で評価しました:
@@ -140,10 +152,6 @@ mutator は**証拠に基づくテキスト勾配**に導かれます — 敗北
 > **ScienceAgentBench における DeepSeek-V3.2 反復学習で 43.1% の成功率 — シングルエージェントベースラインに対して +4.9 ポイント、タスクあたりコスト $1.70。**
 
 > ScienceAgentBench 上で DeepSeek-V3.2 を用いた場合、反復学習は GPT-4o を改善しますが、Claude Haiku 4.5 では僅かな劣化をもたらします。モデル依存の挙動については[論文](https://arxiv.org/abs/2603.28986)で分析しています。PaperBench の結果は [`docs/papers_bench_evaluation.md`](./docs/papers_bench_evaluation.md) を参照してください。
-
-## ベンチマーク (V2)
-
-**現在評価中**
 
 ---
 

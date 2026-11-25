@@ -278,6 +278,18 @@ The illustration shows a research direction, not a claim that Mimosa provides th
 
 ## Research results
 
+### V2 benchmark
+
+Main ladder on **ScienceAgentBench (102 tasks)**. SOLO and ONESHOT / DRAFT results are means of three runs.
+
+| Mode | Task success rate | CodeBERT score (CBS) | Cost per task |
+| --- | ---: | ---: | ---: |
+| SOLO (mean of 3) | 29.4% | 0.921 | $0.12 |
+| ONESHOT / DRAFT (mean of 3) | 34.3% | 0.874 | $0.28 |
+| **DARWIN** | **47.1%** | **0.940** | **$3.49** |
+| REDRAW | 42.2% | 0.883 | $5.11 |
+| GREEDY | 40.2% | 0.908 | $3.95 |
+
 ### V1 benchmark
 
 The following results are from **V1**, on 102 ScienceAgentBench tasks with DeepSeek-V3.2 agents.
@@ -292,8 +304,6 @@ They do not measure the current V2 Policy-BT verifier.
 CBS measures code similarity. It is separate from task success.
 The V1 setup used Opus 4.5 for workflow generation and changes. Costs depend on the selected models and number of runs.
 See the [paper](https://arxiv.org/abs/2603.28986) for methods and limitations.
-
-**V2 evaluation is in progress.**
 
 ## Documentation and contributions
 

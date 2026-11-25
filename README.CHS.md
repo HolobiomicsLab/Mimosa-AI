@@ -126,6 +126,18 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 
 完整流水线:[`docs/concepts/evaluation-pipeline.md`](./docs/concepts/evaluation-pipeline.md)。
 
+## 基准测试 (V2)
+
+**ScienceAgentBench**（102 个任务）上的主要对比结果。SOLO 和 ONESHOT / DRAFT 的结果为三次运行的平均值。
+
+| 模式 | 成功率 | CBS | 单任务成本 |
+| --- | ---: | ---: | ---: |
+| SOLO（三次运行平均） | 29.4 % | 0.921 | $0.12 |
+| ONESHOT / DRAFT（三次运行平均） | 34.3 % | 0.874 | $0.28 |
+| **DARWIN** | **47.1 %** | **0.940** | **$3.49** |
+| REDRAW | 42.2 % | 0.883 | $5.11 |
+| GREEDY | 40.2 % | 0.908 | $3.95 |
+
 ## 基准测试 (V1)
 
 在 **ScienceAgentBench**(102 个任务,`task` 模式 —— 规划层被绕过,因此工作流合成与精化以隔离方式进行评估)上进行评估:
@@ -139,10 +151,6 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 > **在 ScienceAgentBench 上,DeepSeek-V3.2 迭代学习取得 43.1% 成功率 —— 相较单智能体基线提升 +4.9 个百分点,单任务成本 $1.70。**
 
 > 在 ScienceAgentBench 上使用 DeepSeek-V3.2 时,迭代学习提升了 GPT-4o 的表现,但在 Claude Haiku 4.5 上出现了边际退化 —— 与模型相关的行为在[手稿](https://arxiv.org/abs/2603.28986)中有详细分析。PaperBench 结果见 [`docs/papers_bench_evaluation.md`](./docs/papers_bench_evaluation.md)。
-
-## 基准测试 (V2)
-
-**当前正在评估中**
 
 ---
 
