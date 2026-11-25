@@ -280,15 +280,15 @@ The illustration shows a research direction, not a claim that Mimosa provides th
 
 ### V2 benchmark
 
-Main ladder on **ScienceAgentBench (102 tasks)**. SOLO and ONESHOT / DRAFT results are means of three runs.
+Main ladder on **ScienceAgentBench (102 tasks)**. Single agent and multi-agent one shot results are means of three runs.
 
 | Mode | Task success rate | CodeBERT score (CBS) | Cost per task |
 | --- | ---: | ---: | ---: |
-| SOLO (mean of 3) | 29.4% | 0.921 | $0.12 |
-| ONESHOT / DRAFT (mean of 3) | 34.3% | 0.874 | $0.28 |
-| **DARWIN** | **47.1%** | **0.940** | **$3.49** |
-| REDRAW | 42.2% | 0.883 | $5.11 |
-| GREEDY | 40.2% | 0.908 | $3.95 |
+| Single agent (mean of 3) | 29.4% | 0.921 | $0.12 |
+| Multi-agent one shot (mean of 3) | 34.3% | 0.874 | $0.28 |
+| **Multi-agent evolution** | **47.1%** | **0.940** | **$3.49** |
+| Multi-agent resampling | 42.2% | 0.883 | $5.11 |
+| Multi-agent greedy evolution | 40.2% | 0.908 | $3.95 |
 
 ### V1 benchmark
 
