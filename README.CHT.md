@@ -128,6 +128,18 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 
 完整管線：[`docs/concepts/evaluation-pipeline.md`](./docs/concepts/evaluation-pipeline.md)。
 
+## 基準測試 (V2)
+
+**ScienceAgentBench**（102 項任務）上的主要比較結果。單一智能體和多智能體單次執行的結果為三次執行的平均值。
+
+| 模式 | 成功率 | CBS | 每任務成本 |
+| --- | ---: | ---: | ---: |
+| 單一智能體（三次執行平均） | 29.4 % | 0.921 | $0.12 |
+| 多智能體單次執行（三次執行平均） | 34.3 % | 0.874 | $0.28 |
+| **多智能體演化** | **47.1 %** | **0.940** | **$3.49** |
+| 多智能體重新取樣 | 42.2 % | 0.883 | $5.11 |
+| 多智能體貪婪演化 | 40.2 % | 0.908 | $3.95 |
+
 ## 基準測試 (V1)
 
 於 **ScienceAgentBench** 上進行評估（102 項任務，`task` 模式——略過規劃層，使工作流程合成與精煉得以獨立評估）：
@@ -141,10 +153,6 @@ https://github.com/user-attachments/assets/dcd04ade-9c43-44a8-b3e3-a999d3dc895d
 > **於 ScienceAgentBench 上，DeepSeek-V3.2 迭代學習取得 43.1% 成功率 —— 較單一智能體基線提升 +4.9 個百分點，單任務成本 $1.70。**
 
 > 於 ScienceAgentBench 上使用 DeepSeek-V3.2 時，迭代學習能改善 GPT-4o 的表現，但對 Claude Haiku 4.5 卻造成輕微的退化——與模型相關的行為差異已於[論文](https://arxiv.org/abs/2603.28986)中分析。PaperBench 結果請見 [`docs/papers_bench_evaluation.md`](./docs/papers_bench_evaluation.md)。
-
-## 基準測試 (V2)
-
-**目前正在評估中**
 
 ---
 
