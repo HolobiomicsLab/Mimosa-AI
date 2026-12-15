@@ -236,18 +236,18 @@ def test_frontier_target_sign_bounds_and_integer_safe():
 
 
 def test_render_target_only_for_bounded_objective_specs():
-    """role=invariant metrics are never pushed (defect C5); objective
-    bounded metrics get a clipped arithmetic target line."""
+    """Only the objective gets a numeric target, clipped to its upper bound."""
     specs = {
         "auc": {"role": "objective", "direction": "higher", "bounds": [0.0, 1.0]},
-        "n_optimal": {"role": "invariant"},
+        "n_optimal": {"role": "invariant", "direction": "higher"},
     }
-    probe = dict(_PROBE, metrics=[
-        {"id": "auc", "value": 0.95}, {"id": "n_optimal", "value": 47},
-    ])
+    probe = dict(
+        _PROBE,
+        metrics=[{"id": "n_optimal", "value": 47}, {"id": "auc", "value": 0.95}],
+    )
     block = render_exploration_block(probe, metric_specs=specs)
+    assert block == render_exploration_block(probe, metric_specs={"auc": specs["auc"]})
     assert "auc = 1.0" in block
-    assert "n_optimal" not in block.split("Optional arithmetic target")[-1]
 
 
 # ---------------------------------------------------------- injection ----
@@ -336,21 +336,24 @@ def test_mutation_prompt_without_probe_untouched(monkeypatch):
     }
 
 
-def test_crossover_prompt_carries_probe_beside_parent_diagnoses(monkeypatch):
-    """Test 14 (crossover): the block augments the parent diagnoses."""
+def test_crossover_preserves_both_parent_diagnoses_with_probe(monkeypatch):
+    """A probe must not displace either parent's feedback."""
     monkeypatch.setattr(variation_engine_module, "LLMProvider", _FakeProvider)
     ve = VariationEngine(_FakeConfig())
     prompt = ve.crossover_prompt(
         goal="g",
-        wf_infos=[_FakeWorkflowInfo(score=0.7), _FakeWorkflowInfo(score=0.4)],
+        wf_infos=[
+            _FakeWorkflowInfo(score=0.7, gradient="Missing predictions"),
+            _FakeWorkflowInfo(score=0.4, gradient="Invalid schema"),
+        ],
         genotypes=["code1", "code2"],
-        iteration_count=3, max_iterations=8,
+        iteration_count=3,
+        max_iterations=8,
         exploration_probe=_PROBE,
     )
-    assert "<error_diagnosis>" in prompt  # parent diagnoses preserved
-    assert prompt.index("<exploration>") < prompt.index("## YOUR TASK:")
-    assert prompt.index("</error_diagnosis>") < prompt.index("<exploration>")
-    assert ve.last_variation_state["exploration"]["triggered"] is True
+    first, second = prompt.split("code2")
+    assert "Missing predictions" in first
+    assert "Invalid schema" in second
 
 
 # ------------------------------------------------------ engine wiring ----

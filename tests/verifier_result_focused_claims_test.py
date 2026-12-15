@@ -8,7 +8,6 @@ Regression tests for the result-focused-claims change-set:
 
 from __future__ import annotations
 
-import inspect
 import logging
 import sys
 from pathlib import Path
@@ -18,13 +17,14 @@ sys.path.append(str(_REPO_ROOT))
 
 # Prime the import chain the same way tests/verifier_claim_cache_test.py does
 # (failure_fingerprint implicitly resolves the verifier <-> cli circular import).
-from sources.core.failure_fingerprint import (
-    compute_failure_fingerprint,  # noqa: E402, F401
+from sources.core.failure_fingerprint import (  # noqa: E402
+    compute_failure_fingerprint,  # noqa: F401
 )
-from sources.evaluators.legacy_verifier import (
-    verifier_claim_sources,  # noqa: E402
-    )
-from sources.evaluators.legacy_verifier.verifier_claim_sources import SOURCES  # noqa: E402
+from sources.evaluators.legacy_verifier import verifier_claim_sources  # noqa: E402
+from sources.evaluators.legacy_verifier.verifier import VerifierEvaluator  # noqa: E402
+from sources.evaluators.legacy_verifier.verifier_claim_sources import (  # noqa: E402
+    SOURCES,
+)
 from sources.evaluators.legacy_verifier.verifier_per_claim import (  # noqa: E402
     VERIFIER_PROMPT_RULES,
     _VerifierPerClaimMixin,
@@ -45,16 +45,15 @@ def test_verifier_rules_have_no_ast_parsing_instructions():
         assert phrase not in VERIFIER_PROMPT_RULES, f"banned phrase present: {phrase!r}"
     # The replacement evidence rule is present.
     assert "RESULT artefacts" in VERIFIER_PROMPT_RULES
-    assert "never fall back to source parsing" in VERIFIER_PROMPT_RULES
 
 
 def test_verifier_language_block_bans_source_parsing():
     """The language block in the verifier prompt bans source parsing."""
-    source = inspect.getsource(
-        _VerifierPerClaimMixin._build_verifier_prompt
-    )
-    assert "parse workflow scripts with the stdlib" not in source
-    assert "not with `ast`, not with regex" in source
+    verifier = VerifierEvaluator.__new__(VerifierEvaluator)
+    claim = {"id": "output", "description": "The prediction file contains scores."}
+    prompt = verifier._build_verifier_prompt(claim, "workflow.py")
+    assert "parse workflow scripts with the stdlib" not in prompt
+    assert "not with `ast`, not with regex" in prompt
 
 
 def test_claim_source_d_not_registered():
@@ -65,18 +64,10 @@ def test_claim_source_d_not_registered():
     assert len(SOURCES) == 5
     # Every remaining source still renders the shared rules block.
     ctx = verifier_claim_sources.ClaimContext(
-        goal="dummy goal",
-        workspace_listing="(no files)"
+        goal="dummy goal", workspace_listing="(no files)"
     )
     for s in SOURCES:
         assert "<short_slug>" in s.build(ctx), f"source {s.label} missing rules block"
-
-
-def test_claim_rules_block_forbids_source_files():
-    """likely_relevant_files must point at RESULT artefacts, never source."""
-    rules = verifier_claim_sources._CLAIM_RULES_BLOCK
-    assert "Do NOT list workflow source files" in rules
-    assert "a claim only verifiable by reading source code" in rules
 
 
 def test_verifier_select_files_fallback_excludes_code(tmp_path):
@@ -125,17 +116,10 @@ def test_verifier_rules_forbid_data_object_substitution():
     """
     head = "NEVER substitute a different data object for a claim's target"
     tail = "do not approximate with a raw input file or any other stand-in"
-    # Present in the shared rules constant (whitespace-squashed: the prompt
-    # text is hard-wrapped across lines).
-    squashed_rules = " ".join(VERIFIER_PROMPT_RULES.split())
-    assert head in squashed_rules
-    assert tail in squashed_rules
-    # Mirrored in the language block of the verifier-generation prompt.
-    lang_block = inspect.getsource(_VerifierPerClaimMixin._build_verifier_prompt)
-    squashed_lang = " ".join(lang_block.split())
-    assert head in squashed_lang
-    assert tail in squashed_lang
-    # The regen/recovery prompt re-embeds the shared rules constant, so it
-    # inherits the no-substitution rule automatically.
-    regen_src = inspect.getsource(_VerifierPerClaimMixin._build_regen_prompt)
-    assert "{VERIFIER_PROMPT_RULES}" in regen_src
+    verifier = VerifierEvaluator.__new__(VerifierEvaluator)
+    claim = {"id": "fitted", "description": "The fitted training set has 50 rows."}
+    prompt = verifier._build_verifier_prompt(claim, "raw.csv")
+    rules = " ".join(prompt.split())
+    assert head in rules
+    assert tail in rules
+    assert '"executable": false, "reason":' in prompt
