@@ -1,27 +1,61 @@
-"""
-This class handles the creation and assembly of Langraph-SmolAgent workflow generation.
+"""LLM-driven synthesis of LangGraph + SmolAgents workflow source code.
+
+This file owns code generation for workflows: it prompts the workflow LLM,
+extracts and cleans the generated Python, checks the LangGraph structure,
+and assembles a runnable script that wires in the MCP tools, the state
+schema, and the SmolAgents factory. ``WorkflowOrchestrator`` constructs
+one factory per campaign and awaits
+:meth:`WorkflowFactory.craft_workflow` for each new candidate; the
+produced source is what the Layer 3 runner (``workflow_runner.py``)
+executes. It runs during evolution whenever a new workflow genotype is
+needed.
 """
 
 import logging
 import os
+import random
 import re
 import time
 import uuid
 
 from sources.modules import state_schema
 
+from .factory import Factory
 from .llm_provider import LLMConfig, LLMProvider, extract_model_pattern
 from .tools_manager import ToolManager
-from sources.cli.pretty_print import print_ok, print_info, print_warn, print_err
+from sources.cli.pretty_print import (
+    print_ok, print_warn, print_err, print_info,
+    print_phase, print_section,
+    print_iteration_header, print_box,
+    print_summary, print_agent_answers,
+    CYAN, GREEN, YELLOW, RED, DIM, RESET, BOLD,
+)
 
 
-class WorkflowFactory:
-    """Handles the creation and management of Langraph-SmolAgent workflow generation"""
 
-    def __init__(self, config) -> None:
-        """Initialize the workflow crafting system.
+class WorkflowFactory(Factory):
+    """Build executable LangGraph + SmolAgents workflow scripts.
+
+    Drives the LLM to author the workflow ``StateGraph`` body, validates the
+    resulting code, then assembles a runnable Python module that wires in the
+    state schema, MCP tool clients, and the SmolAgents factory.
+    ``WorkflowOrchestrator`` constructs one factory per campaign and awaits
+    :meth:`craft_workflow` for each new candidate. Key invariant: nothing is
+    returned to the caller before the generated body and the assembled script
+    both compile.
+    """
+
+    def __init__(self, config: "Config") -> None:
+        """Copy the config paths this factory reads and writes.
+
+        The orchestrator calls it once at campaign startup, passing the shared
+        :class:`Config` built from the campaign config file. It only stores
+        references; all slow work happens in :meth:`craft_workflow`.
+
         Args:
-            config: Configuration object containing paths and settings
+            config: Live :class:`Config` object providing the workflow and memory
+                directories, the schema and SmolAgents factory code file paths,
+                the workflow-creator prompt path, and the LLM settings.
         """
         self.workflow_dir = config.workflow_dir
         self.memory_dir = config.memory_dir
@@ -32,9 +66,17 @@ class WorkflowFactory:
         self.logger = logging.getLogger(__name__)
 
     def get_system_prompt(self) -> str:
-        """Load the system prompt for workflow generation.
+        """Load the system prompt that steers the workflow-creator LLM.
+
+        ``create_workflow_genotype_code`` calls it before every generation
+        request. It reads the prompt file named by
+        ``config.prompt_workflow_creator`` from disk.
+
         Returns:
-            str: The system prompt content
+            str: Full text of the system prompt file.
+
+        Raises:
+            ValueError: If the prompt file cannot be read from disk.
         """
         try:
             with open(self.prompt_workflow_creator) as f:
@@ -42,14 +84,21 @@ class WorkflowFactory:
         except Exception as e:
             raise ValueError(f"Failed to load system prompt: {str(e)}") from e
 
-
     @staticmethod
     def extract_python_code(code: str) -> str:
-        """Extract Python code blocks from text.
+        """Collect the Python code blocks from raw LLM output.
+
+        ``create_workflow_genotype_code`` calls it on every LLM completion; the
+        input is model text that may mix commentary with ```python fences. It
+        scans the text line by line and keeps only lines inside fenced Python
+        blocks.
+
         Args:
-            code: Text potentially containing Python code blocks
+            code: Raw LLM output text, straight from the provider response.
+
         Returns:
-            str: Extracted Python code
+            str: All fenced Python lines joined with newlines, in file order;
+            empty string when the output contains no Python fence.
         """
         code_blocks = []
         in_code_block = False
@@ -64,42 +113,20 @@ class WorkflowFactory:
                 code_blocks.append(line)
         return "\n".join(code_blocks)
 
-    async def load_tools_code(self) -> tuple[str, str]:
-        """Discover all MCP servers and format their client code.
-        Returns:
-            str: Combined code for all MCP clients.
-            str: Prompt of discovered MCP names for workflow generation tools-awareness.
-        """
-        tools_code = ""
-        existing_tool_prompt = ""
-        tool_manager = ToolManager(self.config)
-        try:
-            tool_setup = False
-            while tool_setup == False:
-                mcps = await tool_manager.discover_mcp_servers()
-                tool_setup = await tool_manager.verify_tools()
-        except Exception as e:
-            self.logger.error(f"load_tools_code: Failed to discover MCP servers: {str(e)}")
-            raise RuntimeError(f"Failed to discover MCP servers: {str(e)}") from e
-        if not mcps:
-            raise ValueError(
-                "\n" + "=" * 80 +
-                "\n🚨  FATAL ERROR: No MCP Servers Found! 🚨"
-                "\n" + "-" * 80 +
-                "\nPlease ensure at least one MCP instance is running on Toolomics."
-                "\nRetrying until MCPs detected.... use CTRL+C to stop."
-                "\n" + "=" * 80 + "\n"
-            )
-        for mcp in mcps:
-            client_code = tool_manager.get_client_code(mcp)
-            client_prompt = tool_manager.get_client_prompt(mcp)
-            tools_code += client_code + "\n"
-            existing_tool_prompt += client_prompt + "\n"
-        print_ok(f"Discovered {len(mcps)} MCP server(s) — workflow generation can start.")
-        return tools_code, existing_tool_prompt
-
     def remove_imports(self, code: str) -> str:
-        # remove attempt from LLM to import modules/class
+        """Remove import lines from generated workflow code.
+
+        ``create_workflow_genotype_code`` calls it right after code extraction;
+        the assembled script already provides the needed imports. It drops every
+        line whose stripped form starts with ``import `` or ``from ``.
+
+        Args:
+            code: Generated workflow source, already extracted from the LLM
+                reply.
+
+        Returns:
+            str: The code with every import line removed.
+        """
         lines = code.splitlines()
         return "\n".join(
             line
@@ -109,67 +136,39 @@ class WorkflowFactory:
             )
         )
 
-    def llm_make_prompts(
-        self,
-        system_prompt: str,
-        craft_instructions: str,
-        existing_tool_prompt: str,
-        path: str,
-        allow_cache: bool
-    ) -> str:
-        """Generate prompts code using the LLM."""
-        prompt = f"""
-You must generate Python code that defines prompt templates for the LangGraph-SmolAgent workflow.
-
-# AVAILABLE TOOLS:
-
-The following tools packages are available for agents:
-{existing_tool_prompt}
-
-# INSTRUCTIONS/GOAL:
-{craft_instructions}
-
-You must first comment about the overall strategy to accomplish the task using the available tools.
-Decide what agent you need and which tools package they should each use.
-Then, generate Python code that defines prompt templates for each agent.
-Do not generate the whole workflow, just the prompts as Python code.
-Generate the prompt within python blocks ```python<code with prompt>```
-Previous workflow failed due to python error ? You don't need to change prompts.
-Keep the prompt short and efficient. Agents are smart domains expert, not children.
-document analysis is highly complex for single agent and therefore require MULTIPLE agents including a quality judge.
-        """
-
-        provider, model = extract_model_pattern(self.config.prompts_llm_model)
-        llm_config = LLMConfig(
-            model=model,
-            provider=provider,
-            reasoning_effort=self.config.reasoning_effort,
-            max_tokens=getattr(self.config, 'max_tokens', 8192)
-        )
-        return LLMProvider("workflow_creator", path, system_prompt, llm_config)(prompt, use_cache=allow_cache)
-
     def llm_make_workflow(
         self,
         system_prompt: str,
         craft_instructions: str,
         existing_tool_prompt: str,
         path: str,
-        prompts_code: str,
-        allow_cache: bool
+        allow_cache: bool,
     ) -> str:
-        """Generate a workflow using the LLM."""
+        """Send one workflow-generation request to the LLM.
+
+        ``create_workflow_genotype_code`` calls it with the system prompt, the
+        current instructions, and the tool catalogue. It builds the user prompt,
+        picks a random temperature for diversity (capped at 1.0 for Anthropic and
+        Claude models), and lets the provider cache the response.
+
+        Args:
+            system_prompt: Workflow-creator system prompt loaded from disk.
+            craft_instructions: Goal-level crafting instructions for this
+                candidate, produced by the evolution layer.
+            existing_tool_prompt: Pre-formatted description of the available MCP
+                tools, built by the tool manager.
+            path: Directory context passed to ``LLMProvider`` for its cache and
+                log files; the workflow's memory directory.
+            allow_cache: When True, the provider may return a cached response for
+                identical prompts.
+
+        Returns:
+            str: Raw LLM completion text, normally containing one or more
+            ```python fences.
+        """
         prompt = f"""
-# EXISTING PROMPTS:
+# INSTRUCTIONS:
 
-The prompts have already been generated for you as Python code:
-
-{prompts_code}
-
-You may add another if prompt if you need to add another agent, or overwrite a prompt by declaring it again if needed. Please use existing prompt as much as possible. Do not EVER rewrite prompt you wish to keep, they will be automatically part of the context. You may add a prompt by including it in the workflow code you write but do NOT rewrite existing prompt.
-
-# INSTRUCTIONS/GOAL:
-
-Generate a workflow for this goal:
 {craft_instructions}
 
 # AVAILABLE TOOLS:
@@ -177,77 +176,99 @@ Generate a workflow for this goal:
 The following tools packages are available for agents:
 {existing_tool_prompt}
 
-# CONSTRAINT:
-
-1. Agents can ONLY use the tools listed above. If a task requires capabilities not available in the listed tools, you MUST clearly state that the task cannot be completed and give up.
-2. Use smart routing, fallback could go all the way back to first agent, not the previous agent.
-3. You must write a commentary before the workflow code explaining the workflow and how you choose to use (or disgard) existing prompts.
-4. Always provide every single agents with a tool to execute bash (execute_command), no matter their specialized task.
-5. Document analysis is highly complex for single agent and therefore require MULTIPLE agents including a quality judge.
-6. Last agent must be an extremely rigourous judge that decide on whenever the task is a success or failure, upon success it should also organize files and ensure the structure is the one expected, ensuring no-error cascade to downstream tasks.
-7. Agent should always be provided with tool to use shell, take notes and retrieve their own memory in addition to a primary tool.
+Proceed to generate the workflow in Python code using the LangGraph library. Follow the instructions and constraints carefully.
         """
 
         provider, model = extract_model_pattern(self.config.workflow_llm_model)
+        temperature = random.uniform(0.7, 1.3) # enhance workflow diversity and avoid error repetition.
+        if provider == "anthropic" or "claude" in model.lower():
+            temperature = min(temperature, 1.0)
+        self.logger.info(f"Workflow LLM temperature: {temperature:.2f}")
         llm_config = LLMConfig(
             model=model,
             provider=provider,
+            temperature=temperature,
             reasoning_effort=self.config.reasoning_effort,
-            max_tokens=getattr(self.config, 'max_tokens', 8192)
+            max_tokens=32000,
+            openrouter_provider=None, # use default
         )
         return LLMProvider("workflow_creator", path, system_prompt, llm_config)(prompt, use_cache=allow_cache)
 
-    def create_workflow_code(
+    def create_workflow_genotype_code(
         self, craft_instructions: str, existing_tool_prompt: str, path: str, allow_cache: bool
     ) -> str:
-        """Generate and validate workflow code.
+        """Produce a cleaned, syntax-checked workflow genotype from the LLM.
+
+        ``craft_workflow`` calls it once per candidate; inputs are the current
+        crafting instructions and the tool catalogue, plus the memory directory
+        for provider files. It runs :meth:`llm_make_workflow`, extracts the
+        Python fences, strips imports, prints the LLM design commentary, and
+        compiles the result to catch syntax errors early.
+
         Args:
-            craft_instructions: The goal description
-            existing_tool_prompt: Description of available tools
+            craft_instructions: Goal-level instructions for the new workflow.
+            existing_tool_prompt: Description of the available MCP tools.
+            path: Directory passed to ``llm_make_workflow`` for provider cache
+                and log files.
+            allow_cache: When True, the provider may reuse a cached completion.
+
         Returns:
-            str: Validated workflow code
+            str: The validated workflow body, that is Python source with no
+            import lines.
+
+        Raises:
+            ValueError: If the LLM call fails, produces no usable code, or the
+                extracted code does not compile.
         """
         self.logger.info("Generating workflow code with LLM...")
         system_prompt = self.get_system_prompt()
         try:
-            print_info("Step 1/2: Generating prompts code…")
-            llm_output = self.llm_make_prompts(
+            print_info("Generating workflow code...")
+            llm_output = self.llm_make_workflow(
                 system_prompt, craft_instructions, existing_tool_prompt, path, allow_cache
             )
-            prompts_code = self.extract_python_code(llm_output)
-            commentary = llm_output.replace(prompts_code, "").split("```python")[0]
-            print_info("LLM commentary on prompts:")
-            print(commentary)
+            print_ok("Workflow code generated by LLM")
+            workflow_genotype_code = self.extract_python_code(llm_output)
+            if not workflow_genotype_code:
+                print_err("No code generated by LLM.")
+            commentary = llm_output.replace(workflow_genotype_code, "").split("```python")[0]
+            print_box(commentary, title="LLM Commentary on Workflow Design", color=CYAN)
 
-            print_info("Step 2/2: Generating workflow code…")
-            llm_output = self.llm_make_workflow(
-                system_prompt, craft_instructions, existing_tool_prompt, path, prompts_code, allow_cache
-            )
-            workflow_code = self.extract_python_code(llm_output)
-            commentary = llm_output.replace(workflow_code, "").split("```python")[0]
-            print_info("LLM commentary on workflow:")
-            print(commentary)
-
-            workflow_code = prompts_code + "\n\n" + workflow_code
-            workflow_code = self.remove_imports(workflow_code)
-            if not workflow_code.strip():
+            workflow_genotype_code = self.remove_imports(workflow_genotype_code)
+            if not workflow_genotype_code.strip():
                 raise ValueError("LLM did not return valid workflow code")
         except Exception as e:
-            self.logger.error(f"create_workflow_code: LLM workflow generation/extraction failed: {str(e)}")
+            self.logger.error(f"create_workflow_genotype_code: LLM workflow generation/extraction failed: {str(e)}")
             raise ValueError(f"LLM workflow generation/extraction failed: {str(e)}") from e
 
         # Validate syntax before returning
         try:
-            compile(workflow_code, "<workflow>", "exec")
+            compile(workflow_genotype_code, "<workflow>", "exec")
         except SyntaxError as e:
-            self.logger.error(f"\n🚨 Invalid workflow code 🚨\n{'='*40}\n\033[91m{workflow_code}\033[0m\n{'='*40}\n{e}")
+            print_err(f"\n🚨 Invalid workflow code 🚨\n{'='*40}\n\033[91m{workflow_genotype_code}\033[0m\n{'='*40}\n{e}")
             raise ValueError(f"LLM generated invalid Python syntax: {e}") from e
 
         self.logger.info("LLM generated workflow code successfully")
-        return workflow_code
+        return workflow_genotype_code
 
-    def validate_workflow_structure(self, workflow_code: str) -> None:
-        """Validate LangGraph workflow structure before execution."""
+    def validate_workflow_structure(self, workflow_genotype_code: str) -> None:
+        """Check the generated code for required LangGraph structure.
+
+        ``craft_workflow`` calls it after generation and before assembly, so a
+        malformed genotype fails fast with a clear message. It regex-checks the
+        source for the required elements: ``StateGraph(WorkflowState)``
+        initialization, conditional edges, SmolAgentFactory and
+        WorkflowNodeFactory usage, a START edge, and at least one node with a
+        valid Python name, and it confirms the START target exists.
+
+        Args:
+            workflow_genotype_code: Generated workflow source to check.
+
+        Raises:
+            ValueError: If any required element is missing, a node name is a
+                keyword or not a valid identifier, or the START edge points to a
+                non-existent node.
+        """
         self.logger.info("Validating workflow structure...")
 
         # Pre-compile regex patterns for efficiency
@@ -277,20 +298,26 @@ The following tools packages are available for agents:
         ]
 
         for pattern, error_msg in required_checks:
-            if not re.search(pattern, workflow_code):
+            if not re.search(pattern, workflow_genotype_code):
                 raise ValueError(error_msg)
 
         # Extract and validate core components
-        start_match = re.search(patterns["start_edge"], workflow_code)
+        start_match = re.search(patterns["start_edge"], workflow_genotype_code)
         if not start_match:
             raise ValueError(
                 "Graph must have entry point: workflow.add_edge(START, 'node_name')"
             )
 
-        nodes = set(re.findall(patterns["nodes"], workflow_code))
+        nodes = set(re.findall(patterns["nodes"], workflow_genotype_code))
         if not nodes:
             raise ValueError("No workflow nodes found")
-        self.logger.debug(f"📋 Workflow nodes discovered: {', '.join(sorted(nodes))}")
+        import keyword as _keyword
+        invalid_ids = {n for n in nodes if _keyword.iskeyword(n) or not n.isidentifier()}
+        if invalid_ids:
+            raise ValueError(
+                f"Workflow node names are Python keywords or invalid identifiers: {sorted(invalid_ids)}"
+            )
+        self.logger.debug(f"Workflow nodes discovered: {', '.join(sorted(nodes))}")
 
         # Validate START edge target exists
         entry_node = start_match.group(1)
@@ -298,56 +325,66 @@ The following tools packages are available for agents:
             raise ValueError(f"START targets non-existent node '{entry_node}'")
         self.logger.debug(f"Workflow entry point: START → {entry_node}")
 
-        self.logger.info("✅ Workflow structure validation passed")
-
-    def create_folder_structure(self, uuid_str: str) -> tuple[str]:
-        """Create directory structure for new workflow.
-        Args:
-            uuid_str: Unique identifier for the workflow
-        Returns:
-            str: Path to created workflow directory
-        """
-        workflow_path = os.path.join(self.workflow_dir, uuid_str)
-        self.logger.info(f"Created workflow directory: {workflow_path}")
-        os.makedirs(workflow_path, exist_ok=True)
-        memory_path = os.path.join(self.memory_dir, uuid_str)
-        os.makedirs(memory_path, exist_ok=True)
-        self.logger.info(f"Created memory directory: {memory_path}")
-        return workflow_path, memory_path
+        self.logger.info("Workflow structure validation passed")
 
     def assemble_workflow(
         self,
         tools_code: str,
         state_code: str,
         smolagent_factory_code: str,
-        workflow_code: str,
+        workflow_genotype_code: str,
         workflow_path: str,
         memory_path: str,
         uuid_str: str,
         goal: str,
+        smolagent_system_prompt: str | None = None,
     ) -> str:
-        """Assemble the complete workflow code.
+        """Assemble the complete, runnable workflow script.
+
+        ``craft_workflow`` calls it after structural validation passes, passing
+        the four code parts plus the target paths. It resolves repo-relative
+        paths, picks the default model id from config, and returns one f-string
+        module that wires in the tools, the state schema, and the SmolAgents
+        factory, embeds config-derived constants (model, engine, timeouts, goal,
+        prompts), compiles the LangGraph, tries to render a PNG diagram, invokes
+        the graph on an initial state built from the schema fields, and saves
+        ``state_result.json``.
+
         Args:
-            tools_code: Code for all MCP clients
-            state_code: Code for the workflow state schema
-            smolagent_factory_code: Code for the SmolAgent factory
-            workflow_code: Generated workflow code by LLM
-            workflow_path: Path to save the workflow
-            memory_path: Path to save the workflow memory
-            uuid_str: Unique identifier for the workflow
-            goal: The goal for the workflow
+            tools_code: Source that defines all MCP tool clients; loaded from
+                disk.
+            state_code: Source that defines the workflow state schema; loaded
+                from the configured schema file.
+            smolagent_factory_code: Source that defines the SmolAgents factory;
+                loaded from the configured factory file.
+            workflow_genotype_code: LLM-generated workflow body, already
+                validated.
+            workflow_path: Directory for workflow artifacts such as the PNG and
+                the state JSON; resolved relative to the repo root.
+            memory_path: Directory for memory artifacts; resolved relative to the
+                repo root.
+            uuid_str: Unique workflow identifier stamped into file names and the
+                initial state.
+            goal: Campaign goal string embedded as ``GOAL`` in the script.
+            smolagent_system_prompt: Optional system prompt embedded as
+                ``SYSTEM_PROMPT``; ``None`` leaves the field unset in the script.
+
         Returns:
-            str: Complete workflow code ready for execution
+            str: Complete Python source of the runnable workflow script.
         """
         from pathlib import Path
         script_dir = Path(__file__).resolve().parent.parent.parent
         memory_path = str((script_dir / memory_path).resolve())
         workflow_path = str((script_dir / workflow_path).resolve())
+        default_model = self.config.smolagent_model_id[0] if isinstance(self.config.smolagent_model_id, list) else self.config.smolagent_model_id
+        # `WorkflowState.model_id` is a single string and is persisted to
+        # `state_result.json`, where cost accounting reads it back; store the
+        # resolved default rather than the raw (possibly list) config value.
         initial_state = {
             key: (
                 uuid_str
                 if key == "workflow_uuid"
-                else self.config.smolagent_model_id
+                else default_model
                 if key == "model_id"
                 else goal
                 if key == "goal"
@@ -355,21 +392,31 @@ The following tools packages are available for agents:
             )
             for key in state_schema.WorkflowState.__annotations__
         }
+        providers = self.config.openrouter_provider_for(default_model) if self.config.orchestrator_choose_model == False else None
+        engine = "mlx" if "mlx-community/" in default_model else self.config.engine_name
         return f"""
 import os
 import sys
 import re
 import json
 from langgraph.graph import StateGraph, START, END
-from typing import TypedDict, List
 from pydantic import BaseModel
+
+# because LLM like to use random typing
+import operator
+from typing import Any, Optional, Union, List, Dict, Tuple, Callable
+from typing import ClassVar, Final, Literal, Protocol, TypedDict
 from typing import Annotated
 
 MEMORY_PATH = {memory_path!r}
 WORKFLOW_PATH = {workflow_path!r}
-MODEL_ID = {self.config.smolagent_model_id!r}
-ENGINE_NAME = {self.config.engine_name!r}
+MODEL_ID = {default_model!r}
+ENGINE_NAME = {engine!r}
+OPENROUTER_PROVIDER = {providers!r}
+AGENT_EXECUTION_TIMEOUT = {self.config.agent_execution_timeout!r}
+SAVE_LOGPROBS = {self.config.save_logprobs!r}
 GOAL = {goal!r}
+SYSTEM_PROMPT = {smolagent_system_prompt!r}
 
 # Load tools
 {tools_code}
@@ -381,7 +428,7 @@ GOAL = {goal!r}
 {smolagent_factory_code}
 
 # Generated workflow
-{workflow_code}
+{workflow_genotype_code}
 
 app = workflow.compile()
 
@@ -410,10 +457,13 @@ print("workflow run: workflow execution completed for UUID:", "{uuid_str}")
 if WORKFLOW_PATH:
     print("workflow run: saving workflow state JSON at :", WORKFLOW_PATH)
     try:
-        with open(os.path.join(WORKFLOW_PATH, "state_result.json"), "w") as f:
+        _state_path = os.path.join(WORKFLOW_PATH, "state_result.json")
+        _tmp_path = _state_path + ".tmp"
+        with open(_tmp_path, "w") as f:
             json.dump(result_state, f, indent=2)
+        os.replace(_tmp_path, _state_path)
     except Exception as e:
-        raise(f"Could not save workflow data:" + str(e))
+        raise(Exception(f"Could not save workflow data:" + str(e)))
 """
 
     async def craft_workflow(
@@ -421,17 +471,39 @@ if WORKFLOW_PATH:
         goal: str,
         craft_instructions: str,
         save_workflow: bool = True,
-        original_task: str = None,
-    ) -> tuple[str, str]:
-        """Main method to craft a complete workflow.
+        original_task: str | None = None,
+    ) -> tuple[str, str, str]:
+        """Craft one complete workflow from a goal, end to end.
+
+        The orchestrator awaits it for every new candidate, passing the possibly
+        knowledge-wrapped goal and the crafting instructions from the evolution
+        layer. It makes a sortable id, loads tool code and template files, asks
+        the LLM for the genotype, saves the genotype early, validates and
+        assembles the full script, and compiles the final code before returning.
+
         Args:
-            goal: The goal description (may be knowledge-wrapped)
-            craft_instructions: The instructions for crafting the workflow
-            template_workflow: pre-existing workflow template UUID
-            save_workflow: Whether to save the workflow
-            original_task: The original unwrapped task for similarity matching
+            goal: The task goal; may be wrapped with retrieved knowledge.
+            craft_instructions: Instructions for the LLM. When equal to
+                ``goal``, the previous attempt did not fail, so the provider
+                cache is allowed.
+            save_workflow: When True, persist workflow and memory artifacts under
+                fresh per-UUID directories; when False, artifacts are not written
+                and only default paths are computed.
+            original_task: The unwrapped original task, stored with the workflow
+                files for similarity checks; ``None`` when not available.
+
         Returns:
-            str: Complete executable workflow code
+            tuple[str, str, str]: ``(complete_code, workflow_genotype_code,
+            uuid_str)``, where ``complete_code`` is the assembled runnable
+            script, ``workflow_genotype_code`` is the LLM-produced body, and
+            ``uuid_str`` is the workflow identifier.
+
+        Raises:
+            RuntimeError: If loading tool code, creating directories, or reading
+                the template code files fails.
+            ValueError: If generation, structural validation, or final
+                compilation fails; these errors carry the workflow UUID
+                prefix, so the caller files the error under this run id.
         """
         # Generate chronologically sortable workflow ID: YYYYMMDD_HHMMSS_shortUUID
         timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -464,308 +536,46 @@ if WORKFLOW_PATH:
         except Exception as e:
             self.logger.error(f"craft_workflow: Failed to load required code files: {str(e)}")
             raise RuntimeError(f"Failed to load required code files: {str(e)}") from e
-        allow_cache = goal == craft_instructions # if goal and craft instructions are the same it mean last workflow didn't fail (dgm level)
+        allow_cache = goal == craft_instructions # if goal and craft instructions are the same it mean last workflow didn't fail (evolve level)
         try:
-            workflow_code = self.create_workflow_code(
+            workflow_genotype_code = self.create_workflow_genotype_code(
                 craft_instructions, existing_tool_prompt, memory_path, allow_cache
             ) # Generate workflow code - let Evolution handle retries
         except Exception as e:
-            raise e # raise error for dgm-level to handle
+            # Keep the slot's uuid so its folder gets the error
+            raise ValueError(f"UUID:{uuid_str}|{e}") from e
         # Save workflow code immediately so learning layer can access it even if validation fails
-        if save_workflow and isinstance(workflow_code, str):
-            self.save_workflow_files(workflow_path, uuid_str, workflow_code, goal, original_task)
+        if save_workflow and isinstance(workflow_genotype_code, str):
+            self.save_workflow_files(workflow_path, uuid_str, workflow_genotype_code, goal, original_task)
 
         try:
-            self.validate_workflow_structure(workflow_code)
+            self.validate_workflow_structure(workflow_genotype_code)
         except Exception as e:
             self.logger.error(f"craft_workflow: Workflow structure validation failed: {str(e)}")
             raise ValueError(f"UUID:{uuid_str}|{str(e)}") from e
 
+        smolagent_system_prompt = await self.load_single_agent_system_prompt()
         # Assemble complete workflow
         complete_code = self.assemble_workflow(
             tools_code,
             state_code,
             smolagent_factory_code,
-            workflow_code,
+            workflow_genotype_code,
             workflow_path,
             memory_path,
             uuid_str,
             goal,
+            smolagent_system_prompt
         )
+
+        try:
+            compile(complete_code, "<assembled_workflow>", "exec")
+        except SyntaxError as e:
+            raise ValueError(f"UUID:{uuid_str}|Assembled workflow has invalid syntax: {e}") from e
 
         self.logger.info("Workflow generation completed")
 
         self.logger.debug(f"Workflow path: {workflow_path}")
         self.logger.debug(f"Memory path: {memory_path}")
 
-        return complete_code, workflow_code, uuid_str
-
-    def _extract_original_from_goal(self, goal: str) -> str:
-        """Extract original task from knowledge-wrapped goal.
-
-        Args:
-            goal: Goal text that may be wrapped with knowledge context
-
-        Returns:
-            str: Extracted original task or goal if not wrapped
-        """
-        if not goal:
-            return ""
-
-        # Pattern: "...Now, use this knowledge to complete:\n<actual_task>"
-        # This is the pattern used by planner._build_knowledge_aware_task()
-        match = re.search(r'Now, use this knowledge to complete:\s*\n(.*)', goal, re.DOTALL)
-        if match:
-            return match.group(1).strip()
-
-        # If no wrapper pattern found, return goal as-is
-        return goal
-
-    def save_workflow_files(
-        self, path: str, uuid_str: str, workflow_code: str, goal: str, original_task: str = None
-    ) -> None:
-        """Save workflow code and metadata to files.
-
-        Args:
-            path: Directory path to save files
-            uuid_str: Unique workflow identifier
-            workflow_code: Generated workflow code
-            goal: The goal description (may be knowledge-wrapped)
-            original_task: The original unwrapped task for similarity matching
-        """
-        try:
-            with open(os.path.join(path, f"workflow_code_{uuid_str}.py"), "w") as f:
-                f.write(workflow_code)
-            self.logger.info(
-                f"Saved workflow code to: {path}/workflow_code_{uuid_str}.py"
-            )
-        except Exception as e:
-            self.logger.error(f"Failed to save workflow code: {str(e)}")
-
-        try:
-            with open(os.path.join(path, f"system_prompt_{uuid_str}.md"), "w") as f:
-                f.write(self.get_system_prompt())
-            self.logger.info(
-                f"Saved system prompt to: {path}/system_prompt_{uuid_str}.md"
-            )
-        except Exception as e:
-            self.logger.error(f"Failed to save system prompt: {str(e)}")
-
-        try:
-            with open(os.path.join(path, f"goal_{uuid_str}.txt"), "w") as f:
-                f.write(goal)
-            self.logger.info(f"Saved goal to: {path}/goal_{uuid_str}.txt")
-        except Exception as e:
-            self.logger.error(f"Failed to save goal: {str(e)}")
-
-        # Save original task for better similarity matching
-        # Extract from goal if not provided explicitly
-        task_to_save = original_task if original_task else self._extract_original_from_goal(goal)
-        if task_to_save:
-            try:
-                with open(os.path.join(path, f"original_task_{uuid_str}.txt"), "w") as f:
-                    f.write(task_to_save)
-                self.logger.info(f"Saved original task to: {path}/original_task_{uuid_str}.txt")
-            except Exception as e:
-                self.logger.error(f"Failed to save original task: {str(e)}")
-
-    def get_engine_code(self) -> str:
-        """Get code snippet for initializing the LLM engine for single agent mode."""
-        model_id = self.config.smolagent_model_id
-        max_tokens = getattr(self.config, 'max_tokens', 8192)
-        provider, _ = extract_model_pattern(self.config.smolagent_model_id)
-        token = os.getenv("HF_TOKEN") if provider == "huggingface" else None
-        return f"""
-model_id = {model_id!r}
-max_tokens = {max_tokens}
-provider = {provider!r}
-token = {token!r}
-engine_name = {self.config.engine_name!r}
-engine = None
-if engine_name == "mlx":
-    engine = MLXModel(
-        model_id=model_id,
-        max_tokens=max_tokens,
-    )
-elif engine_name == "inference_client":
-    if not token:
-        raise ValueError("Hugging Face token is required. Please set the HF_TOKEN environment variable or pass a token.")
-    engine = InferenceClientModel(
-        model_id=model_id,
-        provider=provider,
-        token=token,
-        max_tokens=max_tokens,
-    )
-elif engine_name == "litellm":
-    engine = LiteLLMModel(
-        model_id=model_id,
-        temperature=1.0,
-        max_tokens=max_tokens,
-    )
-elif engine_name == "openai":
-    engine = InferenceClientModel(
-        model_id=model_id,
-        provider=provider,
-        api_key=os.getenv("OPENAI_API_KEY")
-    )
-else:
-    raise ValueError(f"Unknown engine name.. Supported engines are: mlx, hf_api, inference_client and litellm.")
-        """.strip()
-
-    async def craft_single_agent(self, goal: str, original_task: str = None):
-        """
-        For crafting single agent with cost tracking support.
-
-        Args:
-            goal: The goal description (may be knowledge-wrapped)
-            original_task: The original unwrapped task for similarity matching
-
-        Returns:
-            tuple[str, str, str]: (complete_code, workflow_code, uuid)
-        """
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        short_uuid = str(uuid.uuid4())[:8]
-        uuid_str = f"single_agent_{timestamp}_{short_uuid}"
-
-        try:
-            tools_code, existing_tool_prompt = await self.load_tools_code()
-        except Exception as e:
-            self.logger.error(f"craft_single_agent: Failed to load tools code: {str(e)}")
-            raise RuntimeError(f"Failed to load tools code: {str(e)}") from e
-
-        # Create folder structure for cost tracking (like multi-agent mode)
-        workflow_path, memory_path = self.create_folder_structure(uuid_str)
-
-        INSTRUCTIONS = ". ".join([
-            "TASK:",
-            goal,
-            "",
-            "Address complaints from the last agent informations if any.",
-            "",
-            "CONSTRAINTS:",
-            "- No placeholder or example values.",
-            "- No assumptions about missing data. Investigate first using available workspace data.",
-            "- Never plot anything to the user. Plotting causes: 'terminating due to uncaught exception of type NSException'.",
-            "- Save outputs instead of plotting.",
-            "- Only use execute_command to install packages.",
-            "- You are only allowed to use tools to create and execute the code required to accomplish the goal.",
-            "- Use python/code editing tools when available.",
-            "- Wrap any command that may take significant time (>5 minutes) in a timeout.",
-            "",
-            "INITIAL STEP:",
-            "- Assess the workspace by running: ls -la"
-        ])
-
-        # Resolve absolute paths (like craft_workflow does)
-        from pathlib import Path
-        script_dir = Path(__file__).resolve().parent.parent.parent
-        memory_path_abs = str((script_dir / memory_path).resolve())
-        workflow_path_abs = str((script_dir / workflow_path).resolve())
-
-        mcp_vars = sorted(set(
-            re.findall(r"\bMCP_\d+_TOOLS\b", tools_code)
-        ))
-        mcps_string = "MCPS = [\n" + ",\n".join(f"    {name}" for name in mcp_vars) + "\n]"
-        engine_code = self.get_engine_code()
-
-        code = f"""
-import os
-import json
-from dataclasses import asdict
-from typing import List
-
-import smolagents
-from smolagents import CodeAgent, LiteLLMModel, ActionStep, InferenceClientModel, MLXModel
-from smolagents.models import get_dict_from_nested_dataclasses
-from dotenv import load_dotenv
-
-load_dotenv()
-
-MODEL_ID = {self.config.smolagent_model_id!r}
-GOAL = {goal!r}
-INSTRUCTIONS = {INSTRUCTIONS!r}
-MEMORY_PATH = {memory_path_abs!r}
-WORKFLOW_PATH = {workflow_path_abs!r}
-
-{engine_code}
-{tools_code}
-{mcps_string}
-
-all_tools = []
-for mcp_tools in MCPS:
-    all_tools.extend(mcp_tools)
-
-agent = CodeAgent(
-    tools=all_tools,
-    model=engine,
-    name="single_agent",
-    max_steps=256,
-    additional_authorized_imports=["requests", "bs4", "json"],
-)
-
-def save_agent_memories(agent, memory_path: str, agent_name: str):
-    try:
-        memories = []
-        for idx, step in enumerate(agent.memory.steps):
-            if isinstance(step, ActionStep):
-                action_step = step.dict()
-                action_step["model_input_messages"] = (
-                    get_dict_from_nested_dataclasses(
-                        [asdict(msg) if hasattr(msg, '__dataclass_fields__') else msg for msg in step.model_input_messages],
-                        ignore_key="raw"
-                    )
-                    if step.model_input_messages
-                    else None
-                )
-                action_step["model_output_message"] = (
-                    get_dict_from_nested_dataclasses(
-                        step.model_output_message, ignore_key="raw"
-                    )
-                    if step.model_output_message
-                    else None
-                )
-                memories.append(action_step)
-
-        os.makedirs(memory_path, exist_ok=True)
-        agent_task_path = os.path.join(memory_path, f"task_{{agent_name}}.json")
-        with open(agent_task_path, "w") as f:
-            json.dump(memories, f, indent=2)
-        print(f"✅ Agent memories saved successfully to {{{{agent_task_path}}}}")
-    except Exception as e:
-        print(f"⚠️  Failed to save memory: {{{{str(e)}}}}")
-
-# Run agent
-result = agent.run(INSTRUCTIONS)
-
-# Save agent memories for cost tracking
-save_agent_memories(agent, MEMORY_PATH, "single_agent")
-
-# Save state_result.json for cost tracking and evaluation
-state_result = {{
-    "model_id": MODEL_ID,
-    "goal": GOAL,
-    "workflow_uuid": "{uuid_str}",
-    "single_agent_mode": True,
-    "step_name": ["single_agent"],
-    "answers": [str(result)],
-    "success": [True]  # Assume success if no exception
-}}
-
-try:
-    with open(os.path.join(WORKFLOW_PATH, "state_result.json"), "w") as f:
-        json.dump(state_result, f, indent=2)
-    print(f"✅ Saved state_result.json to {{WORKFLOW_PATH}}")
-except Exception as e:
-    print(f"❌ Failed to save state_result.json: {{e}}")
-        """
-
-        # Save metadata files (like multi-agent mode)
-        self.save_workflow_files(
-            workflow_path,
-            uuid_str,
-            code,  # Save the single agent code
-            goal,
-            original_task
-        )
-
-        return code, code, uuid_str
+        return complete_code, workflow_genotype_code, uuid_str
