@@ -5,7 +5,7 @@ MCP server, and at least one LLM API key.
 
 ## Prerequisites
 
-- **Python 3.11–3.13** (3.14 is not yet supported).
+- **Python 3.11 or 3.12** (`requires-python = ">=3.11,<3.13"` in `pyproject.toml`).
 - **[uv](https://github.com/astral-sh/uv)** (recommended) or `pip`.
 - A running **[Toolomics MCP server](https://github.com/HolobiomicsLab/toolomics)**.
 - At least one LLM API key — see [API keys & environment](env.md).
@@ -40,9 +40,22 @@ MCP server, and at least one LLM API key.
     pip install .
     ```
 
+=== "uv tool (standalone command)"
+
+    ```bash
+    uv tool install git+https://github.com/HolobiomicsLab/Mimosa-AI.git
+    mimosa                              # runs from any directory
+    ```
+
+    Installs an isolated `mimosa` executable on your `PATH`. Settings persist
+    to `~/.config/mimosa/config.json`, API keys can live in
+    `~/.config/mimosa/.env`, and runtime state (memory, workflows, run
+    capsules) is kept under `~/.local/share/mimosa/`.
+
 ## 2. Set API keys
 
-Create a `.env` file at the project root with at least one of:
+Create a `.env` file at the project root (or `~/.config/mimosa/.env` for the
+standalone command) with at least one of:
 
 ```env
 ANTHROPIC_API_KEY=...       # Claude — recommended for workflow orchestration
@@ -54,7 +67,7 @@ OPENROUTER_API_KEY=...      # Any model via OpenRouter
 
 # Optional: observability via Langfuse
 LANGFUSE_PUBLIC_KEY=...
-LANGFUSE_PRIVATE_KEY=...
+LANGFUSE_SECRET_KEY=...
 ```
 
 Only the keys you actually use are required. See [API keys & environment](env.md)
@@ -64,7 +77,7 @@ for which provider fits which role.
 
 Follow the setup instructions at
 [HolobiomicsLab/toolomics](https://github.com/HolobiomicsLab/toolomics).
-Configure it to run on a port range — `5000–5100` by default.
+Configure it to run on a port range — `5000–5200` by default.
 
 You can add custom MCP tools via the Toolomics docs; Mimosa picks them up
 automatically through discovery.

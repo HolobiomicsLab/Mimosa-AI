@@ -16,8 +16,8 @@ In practice:
   generation is often weak; iteration finds the strong region.
 - **Warm tasks** (similar runs already on disk) start from a stronger
   baseline thanks to the disk-similarity scan.
-- **Familiar tasks** (a previous run hit the threshold) can reuse a saved
-  workflow without iteration — see [Workspace & audit trail](workspace.md).
+- **Familiar tasks** (similar runs already on disk) can have a stored workflow
+  reused by the selector — see [Workspace & audit trail](workspace.md).
 
 ## How to enable it
 
@@ -40,58 +40,50 @@ Without `--learn`, the engine still runs the verifier but never iterates
 
 ## Termination
 
-Mimosa stops the moment either condition is met:
+Mimosa stops when any of these applies:
 
-- `overall_score >= learned_score_threshold` (config field, default `0.9`).
-- `iteration ≥ max_learning_evolve_iterations` (default `20`).
+- `iteration >= max_learning_evolve_iterations` (config field, default `16`). This hard cap is checked first.
+- Early stop, only after `min_learning_evolve_iterations` (default `6`) generations. `early_stop_mode` (default `auto`) selects plateau mode for relative verifiers (`policy_bt`, `hybrid`) and threshold mode for absolute verifiers (`legacy`, `gold`, scenario).
 
-The "best" workflow at termination — the one with the highest
-`reward_uncapped` in the archive — has its workspace snapshot restored as
-the run's final state.
+At termination the engine selects the best run and restores its workspace
+with `WorkspaceManager.restore_best()`.
 
-!!! tip "Tuning the threshold"
-    - Setting the threshold too high (e.g. `1.0`) means the loop never
-      stops early; you'll always hit `max_learning_evolve_iterations`.
-    - Setting it too low (e.g. `0.7`) means the loop stops after one lucky
-      generation that *happens* to fool the judge.
-    - The default `0.9` is a reasonable balance — adjust based on observed
-      score distributions for your task family.
+!!! tip "Tuning the stop rule"
+    - The default `policy_bt` verifier is relative, so `early_stop_mode="auto"` uses plateau mode: the run stops after `plateau_patience` (default `3`) generations without a new champion.
+    - `learned_score_threshold` (default `0.9`) applies only in threshold mode, which `auto` selects for absolute verifiers (`legacy`, `gold`, scenario).
+    - Raising `plateau_patience` lets the loop explore longer; lowering it stops sooner after a stall.
 
 ## What evolves between generations
 
-| Effective boldness | Mutation scope                                                              |
-| ------------------ | --------------------------------------------------------------------------- |
-| < 0.35             | `EXPLOITATION` — point mutation: minor phrasing / prompt-adjective tweaks   |
-| < 0.50             | `ALIGNMENT` — interface optimization: refine handoff prompts, IO contracts  |
-| < 0.65             | `ADAPTATION` — component overhaul: rewrite lagging agent prompts, swap tools |
-| < 0.90             | `EXPLORATION` — macro structural mutation: add/merge agents, change routing |
-| ≥ 0.90             | `RE-SPECIATION` — clean-slate redesign of the multi-agent architecture      |
+Mutation magnitude is **directive-implicit**: there is no step-size
+controller. Each mutation assembles a deterministic, read-only
+`<search_state>` block — parent score, iteration progress, a plateau
+counter (`iters_since_improvement / 6`) over recent scored offspring,
+the success rate of the last 5 scored offspring, and a short
+score-only trajectory — and the directive LLM judges how bold the next
+change should be (small tweak vs component rewrite vs structural
+redesign) from those facts: recent improvements call for small tweaks,
+a long plateau or a 0 % success rate calls for bolder restructuring.
+Hard guardrails stay in code: the mutation agent budget is sampled
+parent-centered — within ±1 agent of the parent's count, hard-capped
+at `[1, 7]` — at most one agent may be added or removed per mutation,
+and 90 % of the previous workflow must stay unchanged.
 
-Effective boldness is computed from two signals: a plateau counter
-(`iters_since_improvement / 6`) over recent scored offspring, and the
-Rechenberg 1/5 success rate of the last 5 scored offspring (below `0.20`
-the search escalates, above it boldness damps; at `≥ 0.80` it collapses
-regardless of plateau). Only in the last 5 % of the score range does
-the parent's absolute score re-enter, as a near-finish damper, so
-near-winners aren't gambled away one generation before early-stop. The
-agent budget grows with boldness up to a hard ceiling of `7`.
-
-By default `~10 %` of generations do **crossover** instead of mutation
-(`crossover_rate = 0.1`) — two parents combined, best-parent-first, with
+By default `~40 %` of generations do **crossover** instead of mutation
+(`crossover_rate = 0.4`) — two parents combined, best-parent-first, with
 the offspring hard-capped at the highest parent agent count.
 
 ## What you'll see on disk
 
 After a `--learn` run, each generation has its own folder under
-`sources/workflows/<uuid>/`. The "best" UUID is logged to the console at
-the end. Across the run you'll also get:
+`sources/workflows/<uuid>/`. Across the run you'll also get:
 
-- `sources/workflows/<best_uuid>/reward_progress.png` — score-over-iteration curve.
-- `sources/workflows/<best_uuid>/evolution_tree.png` — lineage tree (each
+- `sources/workflows/<uuid>/reward_progress.png` — score-over-iteration curve.
+- `sources/workflows/<uuid>/evolution_tree.png` — lineage tree (each
   node a workflow, edges showing mutation/crossover).
-- `runs_capsule/<capsule_name>/` — archived snapshot of the best run.
+- `runs_capsule/<capsule_name>/` — copy of the workspace contents, written at the end of a `--goal` run.
 
-![Reward progress example](../images/evolve_example.png){ width="70%" }
+![Evolution tree example](../images/evolution_tree.png){ width="60%" }
 
 ## Mid-run interruption
 

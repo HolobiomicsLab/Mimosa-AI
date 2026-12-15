@@ -7,72 +7,98 @@
 }} }%%
 flowchart TB
     %% ===== inputs =====
-    Run[/"workflow run<br/>state_result.json + workspace files<br/>+ agent narration"/]
-    TaskSpec[/"task specification<br/>(user goal / benchmark row)"/]
-    Lit[/"literature grounding<br/>via Perspicacite (Source A only)"/]
+    Goal[/"task goal<br/>(user task / benchmark row)"/]
+    WS[/"generation workspace<br/>run.sh · requirements.txt · deliverables"/]
+    Reg[/"per-task registry<br/>.policy_bt/sha256(goal, session)/<br/>tournament.json · snapshots/uuid"/]
 
-    %% ===== Stage 1: multi-source claim extraction =====
-    subgraph Extract["Stage 1 — multi-source claim extraction (6 sources, merged)"]
-        direction LR
-        SA["A · literature<br/>methodology bar"]
-        SB["B · user goal<br/>explicit deliverables"]
-        SC["C · agent narration<br/>recompute claimed values"]
-        SD["D · math invariants<br/>probabilities / shape / NaN / PSD"]
-        SE["E · CS reproducibility<br/>deps · seeds · no abs paths<br/>(no docs/tests/style)"]
-        SF["F · statistical fingerprint<br/>baselines · degeneracy · leakage"]
-    end
-    TaskSpec --> SA
-    TaskSpec --> SB
-    Run --> SC
-    Run --> SD
-    Run --> SE
-    Run --> SF
-    Lit --> SA
+    Eval["PolicyBTVerifierEvaluator.evaluate(uuid)<br/>evaluator.py · verifier_kind = policy_bt"]
+    Goal --> Eval
+    WS --> Eval
+    Reg --> Eval
 
-    Claims["merged claim set<br/>polarity = success assertion<br/>each tagged hard / soft"]
-    SA --> Claims
-    SB --> Claims
-    SC --> Claims
-    SD --> Claims
-    SE --> Claims
-    SF --> Claims
-
-    %% ===== Stage 2: per-claim verification =====
-    subgraph Pipeline["Stage 2 — per-claim verification"]
+    %% ===== Stage 1: snapshot + reproduction gate =====
+    subgraph Gate["Stage 1 — snapshot + reproduction gate (artifacts.py · reexec.py)"]
         direction TB
-        Classify{"executable<br/>in code?"}
-        GenScript["generate verifier script<br/>(LLM, opens workspace files,<br/>recomputes value;<br/>numpy / pandas / scipy / sklearn)"]
-        AntiTaut["anti-tautology tripwires:<br/>literal/output overlap +<br/>I/O markers check"]
-        Sandbox[["WorkflowRunner sandbox<br/>per-claim execution"]]
-        Soft["soft LLM verdict<br/>(pass / unsure / fail<br/>→ 1.0 / 0.5 / 0.0)<br/>anchored on previews + grounding"]
-        ScoreClaim["per-claim score<br/>+ status (pass / fail / error)"]
+        Snap["artifacts.snapshot → snapshots/uuid<br/>venvs and unreadable entries skipped"]
+        Sh{"run.sh present?"}
+        Contract["reexec._contract (LLM)<br/>installs requirements · regenerates outputs"]
+        Enabled{"policy_bt_reexecute?"}
+        Exec["reexec._execute: fresh venv, /bin/bash run.sh<br/>policy_bt_reexec_timeout_s · trusted local shell"]
+        Outcome{"reexec._finish_execution"}
     end
+    Eval --> Snap --> Sh
+    Sh -- "no" --> Inelig
+    Sh -- "yes" --> Contract
+    Contract -- "fails" --> Inelig
+    Contract -- "passes" --> Enabled
+    Enabled -- "no (status disabled)" --> Elig
+    Enabled -- "yes" --> Exec --> Outcome
+    Outcome -- "succeeded" --> Elig
+    Outcome -- "timed_out · execution_failed · outputs_missing · outputs_unreadable" --> Inelig
+    Elig(["eligible generation"])
+    Inelig(["ineligible: rating 0.0<br/>gradient 'Reproducibility failure: …'"])
 
-    Claims --> Classify
-    Classify -- yes --> GenScript
-    GenScript --> AntiTaut
-    AntiTaut --> Sandbox
-    Sandbox --> ScoreClaim
-    Classify -- no --> Soft
-    Soft --> ScoreClaim
-
-    %% ===== Stage 3: aggregation =====
-    subgraph Aggregate["Stage 3 — aggregation"]
-        Mean["base_mean = importance-weighted mean(non-error claims)"]
-        Cap["hard-fail cap (0.99, soft):<br/>any refuted hard claim flags hard_fail_capped"]
+    %% ===== Stage 2: recon, criteria freeze, policy sources =====
+    subgraph Prep["Stage 2 — PolicyEngine.prepare (policy.py) · criteria frozen once per task"]
+        direction TB
+        Recon["reconnaissance (recon.py)<br/>ONE LLM plan · ≤ 16 read-only inspection rounds<br/>+ whole-file input_profile · one_value_columns (placeholders.py)"]
+        Guard["criteria_guard.guard_plan<br/>code grounding, then ONE LLM keep / reject audit<br/>+ missing held-out criterion for a predicted placeholder column"]
+        Rev{"criteria rejected or<br/>quality criterion missing?"}
+        Sources["frozen criteria (judge = code | vision)<br/>CORE compare(a, b) + ADAPTER normalize()<br/>screen_source AST allowlist · _prepare_smoke"]
     end
+    Elig --> Recon --> Guard --> Rev
+    Rev -- "yes, MAX_PLAN_REVISIONS = 3" --> Recon
+    Rev -- "no revisions left: drop · record quality_gap" --> Sources
 
-    ScoreClaim --> Mean
-    Mean --> Cap
+    %% ===== Stage 3: tournament pairs =====
+    subgraph Tour["Stage 3 — _compare_tournament · every pair, both orders"]
+        direction TB
+        Pair["_compare_pair(new, rival)"]
+        Side{"both sides eligible?"}
+        ExecV["_execution_verdict<br/>ineligible side loses · no policy run"]
+        Worker["_artifact_verdict → pair_workspace → run_pair<br/>python -I -S policy.py --worker · empty env<br/>policy_bt_scorer_timeout_s = 60"]
+        Checks["_worker_pair: compare(a, b) and compare(b, a)<br/>symmetry · self-tie · determinism · null-never-decides"]
+        Fault{"worker fault?"}
+        Repair["repair ≤ policy_bt_repair_rounds<br/>AdaptationError → ADAPTER · other → CORE"]
+        Tie{"code winner = tie?"}
+        Vis["_visual_verdict → VisualChannel.compare<br/>both orders must agree · images on both sides"]
+        Stable{"bundle version unchanged?"}
+    end
+    Sources --> Pair --> Side
+    Side -- "no" --> ExecV --> Stable
+    Side -- "yes" --> Worker --> Checks --> Fault
+    Fault -- "yes" --> Repair --> Worker
+    Fault -- "no" --> Tie
+    Tie -- "yes" --> Vis --> Stable
+    Tie -- "no" --> Stable
+    Stable -- "no: recompute all pairs" --> Pair
 
-    %% ===== Stage 4: abstracted prompt gradient =====
-    Cap --> Overall["overall_score ∈ [0, 1]<br/>+ overall_score_uncapped<br/>(pre-cap, drives QD ranking)"]
-    Cap --> Diag["Stage 4 — abstracted_prompt_gradient<br/>(rubric-blind code-name + sentence)<br/>→ only signal fed back to mutator"]
-    Overall -. drives .-> Loop[/"EvolutionEngine.evolve_generation()"/]
-    Diag -. drives .-> Loop
+    %% ===== Stage 4: ratings and gradient =====
+    subgraph Res["Stage 4 — ratings and results (tournament.py · results.py)"]
+        direction TB
+        Fit["tournament.fit_ratings<br/>regularized Bradley–Terry · ineligible = 0.0"]
+        Fold["results.fold_gradient<br/>losses only if any pair lost · wins only if unbeaten"]
+        Publish["results.publish_results<br/>state_result.json · textual_gradient.txt · evaluation.txt"]
+    end
+    Stable -- "yes" --> Fit --> Fold --> Publish
+    Fail["_record_instrument_error<br/>verifier_instrument_error · reward None (skipped, not 0)"]
+    Eval -. "any exception" .-> Fail
+
+    %% ===== Stage 5: engine consumption =====
+    subgraph Engine["Stage 5 — engine consumption (sources/core/)"]
+        direction TB
+        Refresh["_refresh_policy_bt_rewards → survivor selection"]
+        Parent["WorkflowInfo.abstracted_textual_gradient"]
+        Mutate["variation_engine: mutation and crossover prompts"]
+        Capsule["_select_capsule_run<br/>argmax current Bradley–Terry rating"]
+    end
+    Publish --> Refresh --> Capsule
+    Publish --> Parent --> Mutate
+    Loop[/"EvolutionEngine.evolve_generation()"/]
+    Refresh -. drives .-> Loop
 
     %% ===== styling =====
     classDef stage fill:#F1FBF6,stroke:#2E8B57,stroke-width:1px,color:#0E2A1A;
     classDef external fill:#FFF7E6,stroke:#A36A00,color:#202020;
-    class Extract,Pipeline,Aggregate stage;
-    class Run,TaskSpec,Lit external;
+    class Gate,Prep,Tour,Res,Engine stage;
+    class Goal,WS,Reg external;
